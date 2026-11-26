@@ -20,6 +20,7 @@
 #include "fmgr.h"
 #include "nodes/lockoptions.h"
 #include "nodes/parsenodes.h"
+#include "nodes/supportnodes.h"
 #include "utils/memutils.h"
 
 /* Avoid including access/transam.h here */
@@ -334,6 +335,11 @@ ExecProcNode(PlanState *node)
  * prototypes from functions in execExpr.c
  */
 extern ExprState *ExecInitExpr(Expr *node, PlanState *parent);
+extern ExprState *ExecInitExprArg(Expr *node, PlanState *parent);
+extern List *ExecInitFuncArgList(List *args, Oid funcid, Oid inputcollid,
+								 PlanState *parent);
+extern FuncArgRead ExecFuncArgRead(Oid funcid, List *args, int argno,
+								   Oid inputcollid);
 extern ExprState *ExecInitExprWithParams(Expr *node, ParamListInfo ext_params);
 extern ExprState *ExecInitQual(List *qual, PlanState *parent);
 extern ExprState *ExecInitCheck(List *qual, PlanState *parent);

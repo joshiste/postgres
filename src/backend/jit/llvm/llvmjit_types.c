@@ -179,6 +179,8 @@ void	   *referenced_functions[] =
 	ExecEvalHashedScalarArrayOp,
 	ExecEvalSubPlan,
 	ExecEvalSysVar,
+	ExecEvalVarDetoast,
+	ExecEvalAssignVarDetoast,
 	ExecEvalWholeRowVar,
 	ExecEvalXmlExpr,
 	ExecEvalJsonConstructor,

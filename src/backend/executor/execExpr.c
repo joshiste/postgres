@@ -30,8 +30,10 @@
  */
 #include "postgres.h"
 
+#include "access/htup_details.h"
 #include "access/nbtree.h"
 #include "catalog/objectaccess.h"
+#include "catalog/pg_language.h"
 #include "catalog/pg_proc.h"
 #include "catalog/pg_type.h"
 #include "executor/execExpr.h"
@@ -41,6 +43,7 @@
 #include "miscadmin.h"
 #include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
+#include "nodes/supportnodes.h"
 #include "nodes/subscripting.h"
 #include "optimizer/optimizer.h"
 #include "pgstat.h"
@@ -50,6 +53,7 @@
 #include "utils/jsonfuncs.h"
 #include "utils/jsonpath.h"
 #include "utils/lsyscache.h"
+#include "utils/syscache.h"
 #include "utils/typcache.h"
 
 
@@ -69,11 +73,28 @@ typedef struct ExprSetupInfo
 } ExprSetupInfo;
 
 static void ExecReadyExpr(ExprState *state);
+static ExprState *ExecInitExprInternal(Expr *node, PlanState *parent,
+									   bool detoast_arg, bool existing_only);
+static bool ExecPushDetoastArgStep(Expr *expr, ExprState *state,
+								   Datum *resv, bool *resnull,
+								   bool existing_only,
+								   FunctionCallInfo strict_call);
+static bool ExecVarIsVarlena(PlanState *parent, Var *var);
+static bool ExecVarDetoastOpcode(ExprState *state, Var *var,
+								 ExprEvalOp *opcode);
+static inline Expr *ExecDetoastArgExpr(Expr *arg, ExprState *state);
+static inline void ExecInitDetoastArgExt(Expr *arg, ExprState *state,
+										 Datum *resv, bool *resnull,
+										 bool existing_only);
+static inline void ExecInitDetoastArg(Expr *arg, ExprState *state,
+									  Datum *resv, bool *resnull);
+static void ExecInitFuncArg(Expr *arg, ExprState *state, Datum *resv,
+							bool *resnull, FuncArgRead read);
 static void ExecInitExprRec(Expr *node, ExprState *state,
 							Datum *resv, bool *resnull);
 static void ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args,
 						 Oid funcid, Oid inputcollid,
-						 ExprState *state);
+						 ExprState *state, bool detoast_args);
 static void ExecInitSubPlanExpr(SubPlan *subplan,
 								ExprState *state,
 								Datum *resv, bool *resnull);
@@ -142,6 +163,79 @@ static void ExecInitJsonCoercion(ExprState *state, JsonReturning *returning,
 ExprState *
 ExecInitExpr(Expr *node, PlanState *parent)
 {
+	return ExecInitExprInternal(node, parent, false, false);
+}
+
+/*
+ * As ExecInitExpr, for an expression whose result the caller consumes without
+ * returning it, so that the whole expression is an argument position in the
+ * sense of ExecInitDetoastArg().  Merge clause sides are compiled this way,
+ * and through ExecInitFuncArgList() the arguments of a function called in
+ * FROM or returning a set.
+ */
+ExprState *
+ExecInitExprArg(Expr *node, PlanState *parent)
+{
+	return ExecInitExprInternal(node, parent, true, false);
+}
+
+/*
+ * Prepare the arguments of a call to funcid that execSRF.c evaluates itself,
+ * returning a list of ExprStates, each compiled as ExecFuncArgRead() says, as
+ * ExecInitFunc() does for the calls it compiles.
+ */
+List *
+ExecInitFuncArgList(List *args, Oid funcid, Oid inputcollid,
+					PlanState *parent)
+{
+	List	   *result = NIL;
+	int			nvariable = 0;
+	bool		strict_unknown = false;
+	ListCell   *lc;
+
+	/*
+	 * A strict function is not called if an argument is NULL, and the
+	 * arguments are evaluated one by one before that is known.  So unless
+	 * the others are all constants, none of them makes a detoasted copy.
+	 */
+	foreach(lc, args)
+	{
+		if (!IsA(lfirst(lc), Const))
+			nvariable++;
+	}
+	if (nvariable > 1 && func_strict(funcid))
+		strict_unknown = true;
+
+	foreach(lc, args)
+	{
+		Expr	   *e = lfirst(lc);
+		FuncArgRead read = ExecFuncArgRead(funcid, args,
+										   foreach_current_index(lc),
+										   inputcollid);
+		bool		existing_only = strict_unknown ||
+			read != FUNC_ARG_READS_WHOLE;
+
+		if (read == FUNC_ARG_READS_STORED)
+			result = lappend(result, ExecInitExpr(e, parent));
+		else
+			result = lappend(result,
+							 ExecInitExprInternal(e, parent, true,
+												  existing_only));
+	}
+
+	return result;
+}
+
+/*
+ * Workhorse for ExecInitExpr, ExecInitExprArg and ExecInitFuncArgList.  With
+ * detoast_arg, the expression is compiled as an argument position in the
+ * sense of ExecInitDetoastArg(), and existing_only is as for
+ * ExecInitDetoastArgExt().
+ */
+static ExprState *
+ExecInitExprInternal(Expr *node, PlanState *parent, bool detoast_arg,
+					 bool existing_only)
+{
 	ExprState  *state;
 	ExprEvalStep scratch = {0};
 
@@ -159,7 +253,11 @@ ExecInitExpr(Expr *node, PlanState *parent)
 	ExecCreateExprSetupSteps(state, (Node *) node);
 
 	/* Compile the expression proper */
-	ExecInitExprRec(node, state, &state->resvalue, &state->resnull);
+	if (detoast_arg)
+		ExecInitDetoastArgExt(node, state, &state->resvalue, &state->resnull,
+							  existing_only);
+	else
+		ExecInitExprRec(node, state, &state->resvalue, &state->resnull);
 
 	/* Finally, append a DONE step */
 	scratch.opcode = EEOP_DONE_RETURN;
@@ -377,6 +475,7 @@ ExecBuildProjectionInfo(List *targetList,
 	ExprState  *state;
 	ExprEvalStep scratch = {0};
 	ListCell   *lc;
+	bool		carry_detoast;
 
 	projInfo->pi_exprContext = econtext;
 	/* We embed ExprState into ProjectionInfo instead of doing extra palloc */
@@ -387,6 +486,16 @@ ExecBuildProjectionInfo(List *targetList,
 	state->ext_params = NULL;
 
 	state->resultslot = slot;
+
+	/*
+	 * A column the node detoasts once per row can have its copy
+	 * carried into the result slot beside the stored datum.  The copy
+	 * is borrowed from the source slot rather than owned by the result
+	 * slot, so the result slot must be one that releases the copies
+	 * when it invalidates tts_values.  See ExecEvalAssignVarDetoast().
+	 */
+	carry_detoast = parent != NULL && parent->plan != NULL &&
+		slot->tts_ops->resets_detoasted;
 
 	/* Insert setup steps as needed */
 	ExecCreateExprSetupSteps(state, (Node *) targetList);
@@ -435,17 +544,32 @@ ExecBuildProjectionInfo(List *targetList,
 
 		if (isSafeVar)
 		{
-			/* Fast-path: just generate an EEOP_ASSIGN_*_VAR step */
+			/*
+			 * Fast-path: just generate an EEOP_ASSIGN_*_VAR step.  A column
+			 * the node detoasts once per row gets the variant that carries
+			 * the copy into the result slot alongside the stored datum, so
+			 * that a parent reading the column as an argument finds it.
+			 */
 			switch (variable->varno)
 			{
 				case INNER_VAR:
 					/* get the tuple from the inner node */
-					scratch.opcode = EEOP_ASSIGN_INNER_VAR;
+					if (carry_detoast &&
+						bms_is_member(attnum,
+									  parent->plan->detoast_reuse_inner))
+						scratch.opcode = EEOP_ASSIGN_INNER_VAR_DETOAST;
+					else
+						scratch.opcode = EEOP_ASSIGN_INNER_VAR;
 					break;
 
 				case OUTER_VAR:
 					/* get the tuple from the outer node */
-					scratch.opcode = EEOP_ASSIGN_OUTER_VAR;
+					if (carry_detoast &&
+						bms_is_member(attnum,
+									  parent->plan->detoast_reuse_outer))
+						scratch.opcode = EEOP_ASSIGN_OUTER_VAR_DETOAST;
+					else
+						scratch.opcode = EEOP_ASSIGN_OUTER_VAR;
 					break;
 
 					/* INDEX_VAR is handled by default case */
@@ -459,7 +583,12 @@ ExecBuildProjectionInfo(List *targetList,
 					switch (variable->varreturningtype)
 					{
 						case VAR_RETURNING_DEFAULT:
-							scratch.opcode = EEOP_ASSIGN_SCAN_VAR;
+							if (carry_detoast &&
+								bms_is_member(attnum,
+											  parent->plan->detoast_reuse_scan))
+								scratch.opcode = EEOP_ASSIGN_SCAN_VAR_DETOAST;
+							else
+								scratch.opcode = EEOP_ASSIGN_SCAN_VAR;
 							break;
 						case VAR_RETURNING_OLD:
 							scratch.opcode = EEOP_ASSIGN_OLD_VAR;
@@ -890,6 +1019,258 @@ ExecCheck(ExprState *state, ExprContext *econtext)
 }
 
 /*
+ * How a call to funcid with arguments args reads argument argno, as the
+ * function's support function says (see SupportRequestArgRead).  The executor
+ * compiles each argument position accordingly (ExecInitFunc(),
+ * ExecInitFuncArgList()), and the planner counts references by the same
+ * answer when it decides what to share (pull_multi_detoast_walker()).
+ *
+ * A function that may read none or only part of a value is handed a copy only
+ * if another reference has already made it: making the copy for it would
+ * read the whole value where it reads a chunk or nothing, and the references
+ * after it might never be evaluated.
+ *
+ * A function whose support function does not answer is taken to read the
+ * whole value if it is written in C, where fetching an argument normally
+ * detoasts it.  A function in any other language is handed the stored datum:
+ * the language's call handler passes the argument on to code that may never
+ * look at it, or that returns it as it is, and a detoasted copy would then be
+ * wasted or become the result where the stored datum was.
+ */
+FuncArgRead
+ExecFuncArgRead(Oid funcid, List *args, int argno, Oid inputcollid)
+{
+	HeapTuple	tp;
+	Form_pg_proc procform;
+	Oid			support;
+	FuncArgRead read;
+	SupportRequestArgRead req;
+
+	tp = SearchSysCache1(PROCOID, ObjectIdGetDatum(funcid));
+	if (!HeapTupleIsValid(tp))
+		elog(ERROR, "cache lookup failed for function %u", funcid);
+	procform = (Form_pg_proc) GETSTRUCT(tp);
+	support = procform->prosupport;
+	if (procform->prolang == INTERNALlanguageId ||
+		procform->prolang == ClanguageId)
+		read = FUNC_ARG_READS_WHOLE;
+	else
+		read = FUNC_ARG_READS_STORED;
+	ReleaseSysCache(tp);
+
+	if (!OidIsValid(support))
+		return read;
+
+	req.type = T_SupportRequestArgRead;
+	req.funcid = funcid;
+	req.args = args;
+	req.inputcollid = inputcollid;
+	req.argno = argno;
+	req.read = read;
+
+	if (DatumGetPointer(OidFunctionCall1(support,
+										 PointerGetDatum(&req))) == NULL)
+		return read;
+	return req.read;
+}
+
+/*
+ * If arg is something ExecInitDetoastArg may have a step for, return it with
+ * any RelabelType removed, else NULL.  A Var can have a copy to hand out when
+ * its own node detoasts something once per row.  Expressions outside a plan
+ * tree, and the ones COPY compiles against a ModifyTableState it builds
+ * itself, have no plan to ask.
+ */
+static inline Expr *
+ExecDetoastArgExpr(Expr *arg, ExprState *state)
+{
+	PlanState  *parent = state->parent;
+
+	if (parent == NULL)
+		return NULL;
+
+	while (IsA(arg, RelabelType))
+		arg = ((RelabelType *) arg)->arg;
+	if (IsA(arg, Var))
+	{
+		Plan	   *plan = parent->plan;
+
+		if (plan != NULL &&
+			(plan->detoast_reuse_scan != NULL ||
+			 plan->detoast_reuse_outer != NULL ||
+			 plan->detoast_reuse_inner != NULL))
+			return arg;
+	}
+	return NULL;
+}
+
+/*
+ * Prepare evaluation of an argument whose whole value the consuming step
+ * reads.  Only a Var can have a copy to hand out (see ExecDetoastArgExpr());
+ * everything else, the common case, is
+ * ExecInitExprRec without further ado.
+ */
+static inline void
+ExecInitDetoastArg(Expr *arg, ExprState *state, Datum *resv, bool *resnull)
+{
+	ExecInitDetoastArgExt(arg, state, resv, resnull, false);
+}
+
+/*
+ * As ExecInitDetoastArg, and if existing_only, for a consumer that may read
+ * none of the value (see ExecFuncArgRead()): the step then hands out a copy
+ * that some other reference has made, and otherwise the stored datum.
+ */
+static inline void
+ExecInitDetoastArgExt(Expr *arg, ExprState *state, Datum *resv, bool *resnull,
+					  bool existing_only)
+{
+	Expr	   *expr = ExecDetoastArgExpr(arg, state);
+
+	if (expr == NULL ||
+		!ExecPushDetoastArgStep(expr, state, resv, resnull, existing_only,
+								NULL))
+		ExecInitExprRec(arg, state, resv, resnull);
+}
+
+
+/*
+ * Prepare evaluation of a function argument the way ExecFuncArgRead() says
+ * the function reads it.
+ */
+static void
+ExecInitFuncArg(Expr *arg, ExprState *state, Datum *resv, bool *resnull,
+				FuncArgRead read)
+{
+	switch (read)
+	{
+		case FUNC_ARG_READS_WHOLE:
+			ExecInitDetoastArg(arg, state, resv, resnull);
+			break;
+		case FUNC_ARG_READS_STORED:
+			ExecInitExprRec(arg, state, resv, resnull);
+			break;
+		case FUNC_ARG_READS_PART:
+			ExecInitDetoastArgExt(arg, state, resv, resnull, true);
+			break;
+	}
+}
+
+/*
+ * Out-of-line part of ExecInitDetoastArg: push the step that hands out the
+ * detoasted copy if the argument qualifies, and say whether it did.  A plain
+ * Var of an attribute the node detoasts once per row becomes the
+ * corresponding EEOP_*_VAR_DETOAST step.  Everything else, and every Var in
+ * any other position, goes through ExecInitExprRec and sees the stored datum.
+ * Restricting the steps to argument positions is what keeps a detoasted copy
+ * from ever becoming an expression result: the constructs that return an
+ * input unchanged (bare Vars, RelabelType, CASE, COALESCE, GREATEST/LEAST,
+ * NULLIF) never get one.
+ *
+ * If strict_call is given, the step is an argument of that strict function
+ * call and runs after the call's other arguments have been evaluated.  It
+ * then makes the copy only if none of them is NULL, since the function is not
+ * called otherwise.
+ */
+static bool
+ExecPushDetoastArgStep(Expr *expr, ExprState *state, Datum *resv,
+					   bool *resnull, bool existing_only,
+					   FunctionCallInfo strict_call)
+{
+	ExprEvalStep scratch = {0};
+	Var		   *var = (Var *) expr;
+	ExprEvalOp	opcode;
+
+	if (!ExecVarDetoastOpcode(state, var, &opcode))
+		return false;
+	scratch.opcode = opcode;
+	scratch.d.var.attnum = var->varattno - 1;
+	scratch.d.var.vartype = var->vartype;
+	scratch.d.var.existing_only = existing_only;
+	scratch.d.var.strict_call = strict_call;
+	scratch.resvalue = resv;
+	scratch.resnull = resnull;
+	ExprEvalPushStep(state, &scratch);
+	return true;
+}
+
+/*
+ * Whether var is an attribute its node detoasts once per row, and if so the
+ * EEOP_*_VAR_DETOAST opcode that reads it.
+ */
+static bool
+ExecVarDetoastOpcode(ExprState *state, Var *var, ExprEvalOp *opcode)
+{
+	Plan	   *plan = state->parent->plan;
+	Bitmapset  *attrs;
+
+	if (var->varattno <= 0 || var->varreturningtype != VAR_RETURNING_DEFAULT)
+		return false;
+	switch (var->varno)
+	{
+		case INNER_VAR:
+			attrs = plan->detoast_reuse_inner;
+			*opcode = EEOP_INNER_VAR_DETOAST;
+			break;
+		case OUTER_VAR:
+			attrs = plan->detoast_reuse_outer;
+			*opcode = EEOP_OUTER_VAR_DETOAST;
+			break;
+		default:
+			attrs = plan->detoast_reuse_scan;
+			*opcode = EEOP_SCAN_VAR_DETOAST;
+			break;
+	}
+	if (!bms_is_member(var->varattno, attrs))
+		return false;
+
+	/*
+	 * The planner marks only varlena columns, but a plan changed after
+	 * set_plan_references(), as some extensions do, need not keep to that,
+	 * and the step reads the datum as a pointer.
+	 */
+	return ExecVarIsVarlena(state->parent, var);
+}
+
+/*
+ * Whether var's type is a varlena type.  A plan can mark hundreds of
+ * references, so this asks the descriptor of the slot the Var will be read
+ * from when it has the attribute at the Var's type, as
+ * CheckVarSlotCompatibility() requires of the slot at run time anyway, and
+ * the catalog only otherwise.
+ */
+static bool
+ExecVarIsVarlena(PlanState *parent, Var *var)
+{
+	TupleDesc	desc = NULL;
+
+	switch (var->varno)
+	{
+		case INNER_VAR:
+			if (innerPlanState(parent) != NULL)
+				desc = ExecGetResultType(innerPlanState(parent));
+			break;
+		case OUTER_VAR:
+			if (outerPlanState(parent) != NULL)
+				desc = ExecGetResultType(outerPlanState(parent));
+			break;
+		default:
+			desc = parent->scandesc;
+			break;
+	}
+
+	if (desc != NULL && var->varattno <= desc->natts)
+	{
+		Form_pg_attribute attr = TupleDescAttr(desc, var->varattno - 1);
+
+		if (attr->atttypid == var->vartype)
+			return attr->attlen == -1;
+	}
+
+	return get_typlen(var->vartype) == -1;
+}
+
+/*
  * Prepare a compiled expression for execution.  This has to be called for
  * every ExprState before it can be executed.
  *
@@ -1195,7 +1576,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 
 				ExecInitFunc(&scratch, node,
 							 func->args, func->funcid, func->inputcollid,
-							 state);
+							 state, true);
 				ExprEvalPushStep(state, &scratch);
 				break;
 			}
@@ -1206,7 +1587,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 
 				ExecInitFunc(&scratch, node,
 							 op->args, op->opfuncid, op->inputcollid,
-							 state);
+							 state, true);
 				ExprEvalPushStep(state, &scratch);
 				break;
 			}
@@ -1217,7 +1598,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 
 				ExecInitFunc(&scratch, node,
 							 op->args, op->opfuncid, op->inputcollid,
-							 state);
+							 state, true);
 
 				/*
 				 * Change opcode of call instruction to EEOP_DISTINCT.
@@ -1237,9 +1618,14 @@ ExecInitExprRec(Expr *node, ExprState *state,
 			{
 				NullIfExpr *op = (NullIfExpr *) node;
 
+				/*
+				 * NULLIF returns its first argument when the comparison says
+				 * the values differ, so its arguments are not consumed and
+				 * must not be handed a detoasted copy.
+				 */
 				ExecInitFunc(&scratch, node,
 							 op->args, op->opfuncid, op->inputcollid,
-							 state);
+							 state, false);
 
 				/*
 				 * If first argument is of varlena type, we'll need to ensure
@@ -1329,8 +1715,8 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				if (OidIsValid(opexpr->hashfuncid))
 				{
 					/* Evaluate scalar directly into left function argument */
-					ExecInitExprRec(scalararg, state,
-									&fcinfo->args[0].value, &fcinfo->args[0].isnull);
+					ExecInitDetoastArg(scalararg, state,
+									   &fcinfo->args[0].value, &fcinfo->args[0].isnull);
 
 					/*
 					 * Evaluate array argument into our return value.  There's
@@ -1339,7 +1725,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 					 * EEOP_HASHED_SCALARARRAYOP, and will not be passed to
 					 * any other expression.
 					 */
-					ExecInitExprRec(arrayarg, state, resv, resnull);
+					ExecInitDetoastArg(arrayarg, state, resv, resnull);
 
 					/* And perform the operation */
 					scratch.opcode = EEOP_HASHED_SCALARARRAYOP;
@@ -1353,10 +1739,21 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				}
 				else
 				{
+					FuncArgRead read = ExecFuncArgRead(opexpr->opfuncid,
+													   opexpr->args, 0,
+													   opexpr->inputcollid);
+
+					/*
+					 * The function is not called for a NULL or empty array.
+					 * Only a constant array is known here to be neither.
+					 */
+					if (read == FUNC_ARG_READS_WHOLE && !IsA(arrayarg, Const))
+						read = FUNC_ARG_READS_PART;
+
 					/* Evaluate scalar directly into left function argument */
-					ExecInitExprRec(scalararg, state,
+					ExecInitFuncArg(scalararg, state,
 									&fcinfo->args[0].value,
-									&fcinfo->args[0].isnull);
+									&fcinfo->args[0].isnull, read);
 
 					/*
 					 * Evaluate array argument into our return value.  There's
@@ -1364,7 +1761,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 					 * guaranteed to be overwritten by EEOP_SCALARARRAYOP, and
 					 * will not be passed to any other expression.
 					 */
-					ExecInitExprRec(arrayarg, state, resv, resnull);
+					ExecInitDetoastArg(arrayarg, state, resv, resnull);
 
 					/* And perform the operation */
 					scratch.opcode = EEOP_SCALARARRAYOP;
@@ -1492,7 +1889,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				FieldSelect *fselect = (FieldSelect *) node;
 
 				/* evaluate row/record argument into result area */
-				ExecInitExprRec(fselect->arg, state, resv, resnull);
+				ExecInitDetoastArg(fselect->arg, state, resv, resnull);
 
 				/* and extract field */
 				scratch.opcode = EEOP_FIELDSELECT;
@@ -1625,7 +2022,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				FunctionCallInfo fcinfo_in;
 
 				/* evaluate argument into step's result area */
-				ExecInitExprRec(iocoerce->arg, state, resv, resnull);
+				ExecInitDetoastArg(iocoerce->arg, state, resv, resnull);
 
 				/*
 				 * Prepare both output and input function calls, to be
@@ -1687,7 +2084,7 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				ExprState  *elemstate;
 
 				/* evaluate argument into step's result area */
-				ExecInitExprRec(acoerce->arg, state, resv, resnull);
+				ExecInitDetoastArg(acoerce->arg, state, resv, resnull);
 
 				resultelemtype = get_element_type(acoerce->resulttype);
 				if (!OidIsValid(resultelemtype))
@@ -1957,9 +2354,9 @@ ExecInitExprRec(Expr *node, ExprState *state,
 				{
 					Expr	   *e = (Expr *) lfirst(lc);
 
-					ExecInitExprRec(e, state,
-									&scratch.d.arrayexpr.elemvalues[elemoff],
-									&scratch.d.arrayexpr.elemnulls[elemoff]);
+					ExecInitDetoastArg(e, state,
+									   &scratch.d.arrayexpr.elemvalues[elemoff],
+									   &scratch.d.arrayexpr.elemnulls[elemoff]);
 					elemoff++;
 				}
 
@@ -2129,11 +2526,19 @@ ExecInitExprRec(Expr *node, ExprState *state,
 					 * neither does this code.
 					 */
 
-					/* evaluate left and right args directly into fcinfo */
-					ExecInitExprRec(left_expr, state,
-									&fcinfo->args[0].value, &fcinfo->args[0].isnull);
-					ExecInitExprRec(right_expr, state,
-									&fcinfo->args[1].value, &fcinfo->args[1].isnull);
+					/*
+					 * Evaluate left and right args directly into fcinfo.  The
+					 * comparison is skipped if either is NULL, so neither
+					 * makes a detoasted copy unless the other is a constant.
+					 */
+					ExecInitDetoastArgExt(left_expr, state,
+										  &fcinfo->args[0].value,
+										  &fcinfo->args[0].isnull,
+										  !IsA(right_expr, Const));
+					ExecInitDetoastArgExt(right_expr, state,
+										  &fcinfo->args[1].value,
+										  &fcinfo->args[1].isnull,
+										  !IsA(left_expr, Const));
 
 					scratch.opcode = EEOP_ROWCOMPARE_STEP;
 					scratch.d.rowcompare_step.finfo = finfo;
@@ -2701,13 +3106,15 @@ ExprEvalPushStep(ExprState *es, const ExprEvalStep *s)
  */
 static void
 ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
-			 Oid inputcollid, ExprState *state)
+			 Oid inputcollid, ExprState *state, bool detoast_args)
 {
 	int			nargs = list_length(args);
 	AclResult	aclresult;
 	FmgrInfo   *flinfo;
 	FunctionCallInfo fcinfo;
 	int			argno;
+	int			nvariable = 0;
+	Bitmapset  *deferred = NULL;
 	ListCell   *lc;
 
 	/* Check permission to call function */
@@ -2757,6 +3164,12 @@ ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
 				 executor_errposition(state->parent->state,
 									  exprLocation((Node *) node)) : 0));
 
+	foreach(lc, args)
+	{
+		if (!IsA(lfirst(lc), Const))
+			nvariable++;
+	}
+
 	/* Build code to evaluate arguments directly into the fcinfo struct */
 	argno = 0;
 	foreach(lc, args)
@@ -2776,12 +3189,49 @@ ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
 		}
 		else
 		{
-			ExecInitExprRec(arg, state,
-							&fcinfo->args[argno].value,
-							&fcinfo->args[argno].isnull);
+			Expr	   *expr = NULL;
+			FuncArgRead read = FUNC_ARG_READS_STORED;
+
+			/* Ask how the function reads only what can have a copy. */
+			if (detoast_args)
+				expr = ExecDetoastArgExpr(arg, state);
+			if (expr != NULL)
+				read = ExecFuncArgRead(funcid, args, argno, inputcollid);
+
+			if (read == FUNC_ARG_READS_WHOLE &&
+				flinfo->fn_strict && nvariable > 1)
+			{
+				/*
+				 * A strict function is not called if another argument turns
+				 * out to be NULL, so the step that makes the copy has to
+				 * wait until the other arguments have been evaluated.  A Var
+				 * can be fetched then just as well.
+				 */
+				deferred = bms_add_member(deferred, argno);
+			}
+			else
+				ExecInitFuncArg(arg, state,
+								&fcinfo->args[argno].value,
+								&fcinfo->args[argno].isnull, read);
 		}
 		argno++;
 	}
+
+	argno = -1;
+	while ((argno = bms_next_member(deferred, argno)) >= 0)
+	{
+		Expr	   *arg = (Expr *) list_nth(args, argno);
+		Expr	   *expr = ExecDetoastArgExpr(arg, state);
+
+		if (!ExecPushDetoastArgStep(expr, state,
+									&fcinfo->args[argno].value,
+									&fcinfo->args[argno].isnull,
+									false, fcinfo))
+			ExecInitExprRec(arg, state,
+							&fcinfo->args[argno].value,
+							&fcinfo->args[argno].isnull);
+	}
+	bms_free(deferred);
 
 	/* Insert appropriate opcode depending on strictness and stats level */
 	if (pgstat_track_functions <= flinfo->fn_stats)
@@ -3319,8 +3769,32 @@ ExecInitSubscriptingRef(ExprEvalStep *scratch, SubscriptingRef *sbsref,
 	 * won't use that as target for any of the other subexpressions, and it'll
 	 * be overwritten by the final EEOP_SBSREF_FETCH/ASSIGN step, which is
 	 * pushed last.
+	 *
+	 * An assignment is not an argument position: it can return the container
+	 * unchanged (array_set_slice() does for a NULL source), and a detoasted
+	 * copy would then be stored where the toast pointer could have been kept.
+	 * A fetch does not read the container if a subscript turns out to be
+	 * NULL, so it makes a copy only if the subscripts are all constants.
 	 */
-	ExecInitExprRec(sbsref->refexpr, state, resv, resnull);
+	if (sbsref->refassgnexpr != NULL)
+		ExecInitExprRec(sbsref->refexpr, state, resv, resnull);
+	else
+	{
+		bool		existing_only = false;
+
+		foreach(lc, sbsref->refupperindexpr)
+		{
+			if (lfirst(lc) != NULL && !IsA(lfirst(lc), Const))
+				existing_only = true;
+		}
+		foreach(lc, sbsref->reflowerindexpr)
+		{
+			if (lfirst(lc) != NULL && !IsA(lfirst(lc), Const))
+				existing_only = true;
+		}
+		ExecInitDetoastArgExt(sbsref->refexpr, state, resv, resnull,
+							  existing_only);
+	}
 
 	/*
 	 * If refexpr yields NULL, and the operation should be strict, then result
@@ -4420,10 +4894,10 @@ ExecBuildHash32Expr(TupleDesc desc, const TupleTableSlotOps *ops,
 		 * Build the steps to evaluate the hash function's argument, placing
 		 * the value in the 0th argument of the hash func.
 		 */
-		ExecInitExprRec(expr,
-						state,
-						&fcinfo->args[0].value,
-						&fcinfo->args[0].isnull);
+		ExecInitDetoastArg(expr,
+						   state,
+						   &fcinfo->args[0].value,
+						   &fcinfo->args[0].isnull);
 
 		if (i == num_exprs - 1)
 		{
