@@ -1077,9 +1077,10 @@ ExecFuncArgRead(Oid funcid, List *args, int argno, Oid inputcollid)
 /*
  * If arg is something ExecInitDetoastArg may have a step for, return it with
  * any RelabelType removed, else NULL.  A Var can have a copy to hand out when
- * its own node detoasts something once per row.  Expressions outside a plan
- * tree, and the ones COPY compiles against a ModifyTableState it builds
- * itself, have no plan to ask.
+ * its own node detoasts something once per row, a PARAM_EXEC parameter when
+ * any node of the plan does, since the copy it finds was made elsewhere.
+ * Expressions outside a plan tree, and the ones COPY compiles against a
+ * ModifyTableState it builds itself, have no plan to ask.
  */
 static inline Expr *
 ExecDetoastArgExpr(Expr *arg, ExprState *state)
@@ -1101,13 +1102,20 @@ ExecDetoastArgExpr(Expr *arg, ExprState *state)
 			 plan->detoast_reuse_inner != NULL))
 			return arg;
 	}
+	else if (IsA(arg, Param) && ((Param *) arg)->paramkind == PARAM_EXEC)
+	{
+		PlannedStmt *pstmt = parent->state ? parent->state->es_plannedstmt : NULL;
+
+		if (pstmt != NULL && pstmt->detoastReuse)
+			return arg;
+	}
 	return NULL;
 }
 
 /*
  * Prepare evaluation of an argument whose whole value the consuming step
- * reads.  Only a Var can have a copy to hand out (see ExecDetoastArgExpr());
- * everything else, the common case, is
+ * reads.  Only a Var or a PARAM_EXEC parameter can have a copy to hand out
+ * (see ExecDetoastArgExpr()); everything else, the common case, is
  * ExecInitExprRec without further ado.
  */
 static inline void
@@ -1160,12 +1168,14 @@ ExecInitFuncArg(Expr *arg, ExprState *state, Datum *resv, bool *resnull,
  * Out-of-line part of ExecInitDetoastArg: push the step that hands out the
  * detoasted copy if the argument qualifies, and say whether it did.  A plain
  * Var of an attribute the node detoasts once per row becomes the
- * corresponding EEOP_*_VAR_DETOAST step.  Everything else, and every Var in
- * any other position, goes through ExecInitExprRec and sees the stored datum.
- * Restricting the steps to argument positions is what keeps a detoasted copy
- * from ever becoming an expression result: the constructs that return an
- * input unchanged (bare Vars, RelabelType, CASE, COALESCE, GREATEST/LEAST,
- * NULLIF) never get one.
+ * corresponding EEOP_*_VAR_DETOAST step; a varlena PARAM_EXEC parameter becomes
+ * EEOP_PARAM_EXEC_DETOAST, which does the same for a parameter set from a slot
+ * column.  Everything else, and every Var or Param in any other position,
+ * goes through ExecInitExprRec and sees the stored datum.  Restricting the
+ * steps to argument positions is what keeps a detoasted copy from ever
+ * becoming an expression result: the constructs that return an input
+ * unchanged (bare Vars, RelabelType, CASE, COALESCE, GREATEST/LEAST, NULLIF)
+ * never get one.
  *
  * If strict_call is given, the step is an argument of that strict function
  * call and runs after the call's other arguments have been evaluated.  It
@@ -1178,16 +1188,33 @@ ExecPushDetoastArgStep(Expr *expr, ExprState *state, Datum *resv,
 					   FunctionCallInfo strict_call)
 {
 	ExprEvalStep scratch = {0};
-	Var		   *var = (Var *) expr;
-	ExprEvalOp	opcode;
 
-	if (!ExecVarDetoastOpcode(state, var, &opcode))
-		return false;
-	scratch.opcode = opcode;
-	scratch.d.var.attnum = var->varattno - 1;
-	scratch.d.var.vartype = var->vartype;
-	scratch.d.var.existing_only = existing_only;
-	scratch.d.var.strict_call = strict_call;
+	if (IsA(expr, Param))
+	{
+		Param	   *param = (Param *) expr;
+
+		if (param->paramkind != PARAM_EXEC ||
+			get_typlen(param->paramtype) != -1)
+			return false;
+		scratch.opcode = EEOP_PARAM_EXEC_DETOAST;
+		scratch.d.param.paramid = param->paramid;
+		scratch.d.param.paramtype = param->paramtype;
+		scratch.d.param.existing_only = existing_only;
+		scratch.d.param.strict_call = strict_call;
+	}
+	else
+	{
+		Var		   *var = (Var *) expr;
+		ExprEvalOp	opcode;
+
+		if (!ExecVarDetoastOpcode(state, var, &opcode))
+			return false;
+		scratch.opcode = opcode;
+		scratch.d.var.attnum = var->varattno - 1;
+		scratch.d.var.vartype = var->vartype;
+		scratch.d.var.existing_only = existing_only;
+		scratch.d.var.strict_call = strict_call;
+	}
 	scratch.resvalue = resv;
 	scratch.resnull = resnull;
 	ExprEvalPushStep(state, &scratch);
@@ -3205,9 +3232,14 @@ ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
 				 * A strict function is not called if another argument turns
 				 * out to be NULL, so the step that makes the copy has to
 				 * wait until the other arguments have been evaluated.  A Var
-				 * can be fetched then just as well.
+				 * can be fetched then just as well; a parameter is evaluated
+				 * here, in its place, and looked at again later.
 				 */
 				deferred = bms_add_member(deferred, argno);
+				if (IsA(expr, Param))
+					ExecInitExprRec(arg, state,
+									&fcinfo->args[argno].value,
+									&fcinfo->args[argno].isnull);
 			}
 			else
 				ExecInitFuncArg(arg, state,
@@ -3226,7 +3258,8 @@ ExecInitFunc(ExprEvalStep *scratch, Expr *node, List *args, Oid funcid,
 		if (!ExecPushDetoastArgStep(expr, state,
 									&fcinfo->args[argno].value,
 									&fcinfo->args[argno].isnull,
-									false, fcinfo))
+									false, fcinfo) &&
+			IsA(expr, Var))
 			ExecInitExprRec(arg, state,
 							&fcinfo->args[argno].value,
 							&fcinfo->args[argno].isnull);
@@ -3298,6 +3331,7 @@ ExecInitSubPlanExpr(SubPlan *subplan,
 	{
 		int			paramid = lfirst_int(l);
 		Expr	   *arg = (Expr *) lfirst(pvar);
+		Expr	   *src = arg;
 
 		ExecInitExprRec(arg, state, resv, resnull);
 
@@ -3307,6 +3341,22 @@ ExecInitSubPlanExpr(SubPlan *subplan,
 		scratch.d.param.paramid = paramid;
 		/* paramtype's not actually used, but we might as well fill it */
 		scratch.d.param.paramtype = exprType((Node *) arg);
+
+		/*
+		 * A plain column value may have a detoasted copy beside its slot;
+		 * tell the step where, so that argument positions in the subplan can
+		 * use it (see ExecEvalParamExecDetoast).
+		 */
+		scratch.d.param.srcattnum = 0;
+		scratch.d.param.srcvarno = 0;
+		while (IsA(src, RelabelType))
+			src = ((RelabelType *) src)->arg;
+		if (IsA(src, Var) && ((Var *) src)->varattno > 0 &&
+			((Var *) src)->varreturningtype == VAR_RETURNING_DEFAULT)
+		{
+			scratch.d.param.srcattnum = ((Var *) src)->varattno;
+			scratch.d.param.srcvarno = ((Var *) src)->varno;
+		}
 		ExprEvalPushStep(state, &scratch);
 	}
 

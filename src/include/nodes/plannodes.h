@@ -83,6 +83,9 @@ typedef struct PlannedStmt
 	/* do I set the command result tag? */
 	bool		canSetTag;
 
+	/* was detoast_reuse on at plan time?  (see ExecDetoastArgExpr) */
+	bool		detoastReuse;
+
 	/* redo plan when TransactionXmin changes? */
 	bool		transientPlan;
 
