@@ -13067,6 +13067,37 @@ dynamic_library_path = '/usr/local/lib/postgresql:$libdir'
       </listitem>
      </varlistentry>
 
+     <varlistentry id="guc-detoast-reuse" xreflabel="detoast_reuse">
+      <term><varname>detoast_reuse</varname> (<type>boolean</type>)
+      <indexterm>
+       <primary><varname>detoast_reuse</varname> configuration parameter</primary>
+      </indexterm>
+      </term>
+      <listitem>
+       <para>
+        When a query references the same toasted column in several
+        expressions of one plan node, the executor normally detoasts the
+        value once per reference.  With this parameter on, the planner marks
+        such columns and the executor detoasts each of them once per row,
+        passing the detoasted value to the other references.
+        The default is on.
+       </para>
+       <para>
+        The functions that report the stored form of a value,
+        <function>pg_column_size</function>,
+        <function>pg_column_compression</function> and
+        <function>pg_column_toast_chunk_id</function>, are passed the stored
+        value when applied to the column directly, and so is a function
+        written in a procedural language or in SQL that receives the column
+        as an argument.
+       </para>
+       <para>
+        The parameter is consulted when a query is planned.  Setting it off
+        restores the per-reference behavior for plans made afterwards.
+       </para>
+      </listitem>
+     </varlistentry>
+
      <varlistentry id="guc-ignore-system-indexes" xreflabel="ignore_system_indexes">
       <term><varname>ignore_system_indexes</varname> (<type>boolean</type>)
       <indexterm>

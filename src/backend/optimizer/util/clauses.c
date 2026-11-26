@@ -7055,3 +7055,301 @@ make_SAOP_expr(Oid oper, Node *leftexpr, Oid coltype, Oid arraycollid,
 
 	return saopexpr;
 }
+
+/*****************************************************************************
+ *		Find Vars read in detoasting argument positions
+ *****************************************************************************/
+
+typedef struct
+{
+	Index		varno;			/* only Vars of this varno count; 0 = any */
+	Bitmapset  *seen;			/* attnos seen in a detoasting position */
+	Bitmapset  *multi;			/* attnos seen in two or more */
+	List	   *vars;			/* one Var per attno in seen */
+} pull_multi_detoast_context;
+
+static bool pull_multi_detoast_walker(Node *node,
+									  pull_multi_detoast_context *context);
+
+/*
+ * If arg is a plain user-column Var of the wanted varno (0 means any),
+ * possibly relabeled, return it, else NULL.
+ */
+static Var *
+strip_relabel_var(Node *arg, Index varno)
+{
+	while (IsA(arg, RelabelType))
+		arg = (Node *) ((RelabelType *) arg)->arg;
+	if (IsA(arg, Var) && ((Var *) arg)->varattno > 0 &&
+		((Var *) arg)->varreturningtype == VAR_RETURNING_DEFAULT &&
+		(varno == 0 || ((Var *) arg)->varno == varno))
+		return (Var *) arg;
+	return NULL;
+}
+
+/*
+ * Count arg as a detoasting reference if it is a Var of interest, and look
+ * for references inside it otherwise.
+ */
+static void
+pull_multi_detoast_count(Node *arg, pull_multi_detoast_context *context)
+{
+	Var		   *var = strip_relabel_var(arg, context->varno);
+
+	if (var == NULL)
+	{
+		pull_multi_detoast_walker(arg, context);
+		return;
+	}
+	if (bms_is_member(var->varattno, context->seen))
+		context->multi = bms_add_member(context->multi, var->varattno);
+	else
+	{
+		context->seen = bms_add_member(context->seen, var->varattno);
+		context->vars = lappend(context->vars, var);
+	}
+}
+
+/*
+ * Treat each argument of a function-like node as a detoasting reference when
+ * it is a plain Var (possibly relabeled); recurse into anything else.
+ */
+static void
+pull_multi_detoast_args(List *args, bool detoasts,
+						pull_multi_detoast_context *context)
+{
+	ListCell   *lc;
+
+	foreach(lc, args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+
+		if (detoasts)
+			pull_multi_detoast_count(arg, context);
+		else
+			pull_multi_detoast_walker(arg, context);
+	}
+}
+
+/*
+ * Count the arguments of a call to funcid that read the whole value, as
+ * ExecFuncArgRead() says the executor compiles them.  An argument that may
+ * be read only in part does not count.
+ */
+static void
+pull_multi_detoast_call(List *args, Oid funcid, Oid inputcollid, bool retset,
+						pull_multi_detoast_context *context)
+{
+	int			nvariable = 0;
+	ListCell   *lc;
+
+	/*
+	 * As in ExecInitFuncArgList(), no argument of a strict set-returning
+	 * function makes a copy unless the others are all constants.
+	 */
+	if (retset)
+	{
+		foreach(lc, args)
+		{
+			if (!IsA(lfirst(lc), Const))
+				nvariable++;
+		}
+		if (nvariable > 1 && func_strict(funcid))
+		{
+			pull_multi_detoast_args(args, false, context);
+			return;
+		}
+	}
+
+	foreach(lc, args)
+	{
+		Node	   *arg = (Node *) lfirst(lc);
+
+		if (strip_relabel_var(arg, context->varno) != NULL &&
+			ExecFuncArgRead(funcid, args, foreach_current_index(lc),
+							inputcollid) == FUNC_ARG_READS_WHOLE)
+			pull_multi_detoast_count(arg, context);
+		else
+			pull_multi_detoast_walker(arg, context);
+	}
+}
+
+static bool
+pull_multi_detoast_walker(Node *node, pull_multi_detoast_context *context)
+{
+	if (node == NULL)
+		return false;
+
+	switch (nodeTag(node))
+	{
+		case T_Var:
+			/* a Var reached here is passed along whole, not detoasted */
+			return false;
+		case T_FuncExpr:
+			{
+				FuncExpr   *f = (FuncExpr *) node;
+
+				pull_multi_detoast_call(f->args, f->funcid, f->inputcollid,
+										f->funcretset, context);
+				return false;
+			}
+		case T_OpExpr:
+		case T_DistinctExpr:
+			{
+				OpExpr	   *op = (OpExpr *) node;
+
+				pull_multi_detoast_call(op->args, op->opfuncid,
+										op->inputcollid, op->opretset,
+										context);
+				return false;
+			}
+		case T_ScalarArrayOpExpr:
+			{
+				ScalarArrayOpExpr *saop = (ScalarArrayOpExpr *) node;
+
+				Node	   *scalararg = (Node *) linitial(saop->args);
+				Node	   *arrayarg = (Node *) lsecond(saop->args);
+
+				/*
+				 * The hashed form hashes the whole scalar.  Otherwise the
+				 * operator's function reads it, unless the array turns out
+				 * to be NULL or empty, which only a constant is known not to
+				 * be.  The array is read whole in either form.
+				 */
+				if (OidIsValid(saop->hashfuncid) ||
+					(IsA(arrayarg, Const) &&
+					 strip_relabel_var(scalararg, context->varno) != NULL &&
+					 ExecFuncArgRead(saop->opfuncid, saop->args, 0,
+									 saop->inputcollid) == FUNC_ARG_READS_WHOLE))
+					pull_multi_detoast_count(scalararg, context);
+				else
+					pull_multi_detoast_walker(scalararg, context);
+				pull_multi_detoast_count(arrayarg, context);
+				return false;
+			}
+		case T_CoerceViaIO:
+			pull_multi_detoast_count((Node *) ((CoerceViaIO *) node)->arg,
+									 context);
+			return false;
+		case T_ArrayCoerceExpr:
+			pull_multi_detoast_count((Node *) ((ArrayCoerceExpr *) node)->arg,
+									 context);
+			pull_multi_detoast_walker((Node *) ((ArrayCoerceExpr *) node)->elemexpr,
+									  context);
+			return false;
+		case T_FieldSelect:
+			pull_multi_detoast_count((Node *) ((FieldSelect *) node)->arg,
+									 context);
+			return false;
+		case T_SubscriptingRef:
+			{
+				SubscriptingRef *sbsref = (SubscriptingRef *) node;
+				bool		certain = sbsref->refassgnexpr == NULL;
+				ListCell   *lc;
+
+				/*
+				 * An assignment can return its container unchanged, and a
+				 * fetch does not read it if a subscript turns out to be NULL.
+				 */
+				foreach(lc, sbsref->refupperindexpr)
+				{
+					if (lfirst(lc) != NULL && !IsA(lfirst(lc), Const))
+						certain = false;
+				}
+				foreach(lc, sbsref->reflowerindexpr)
+				{
+					if (lfirst(lc) != NULL && !IsA(lfirst(lc), Const))
+						certain = false;
+				}
+				if (certain)
+					pull_multi_detoast_count((Node *) sbsref->refexpr,
+											 context);
+				else
+					pull_multi_detoast_walker((Node *) sbsref->refexpr,
+											  context);
+				pull_multi_detoast_walker((Node *) sbsref->refupperindexpr,
+										  context);
+				pull_multi_detoast_walker((Node *) sbsref->reflowerindexpr,
+										  context);
+				pull_multi_detoast_walker((Node *) sbsref->refassgnexpr,
+										  context);
+				return false;
+			}
+		case T_ArrayExpr:
+			pull_multi_detoast_args(((ArrayExpr *) node)->elements, true,
+									context);
+			return false;
+		case T_RowCompareExpr:
+			{
+				RowCompareExpr *rcexpr = (RowCompareExpr *) node;
+				ListCell   *l,
+						   *r;
+
+				/* a side is not read if the other turns out to be NULL */
+				forboth(l, rcexpr->largs, r, rcexpr->rargs)
+				{
+					Node	   *larg = (Node *) lfirst(l);
+					Node	   *rarg = (Node *) lfirst(r);
+
+					if (IsA(rarg, Const))
+						pull_multi_detoast_count(larg, context);
+					else
+						pull_multi_detoast_walker(larg, context);
+					if (IsA(larg, Const))
+						pull_multi_detoast_count(rarg, context);
+					else
+						pull_multi_detoast_walker(rarg, context);
+				}
+				return false;
+			}
+		default:
+
+			/*
+			 * Everything else (CASE, COALESCE, GREATEST/LEAST, NULLIF, ROW(),
+			 * boolean operators, NullTest, TargetEntry, ...) hands the datum
+			 * on without looking inside it, or returns it unchanged; only
+			 * what it feeds into can detoast.  The executor has the matching
+			 * list, the places ExecInitDetoastArg is used in execExpr.c, and
+			 * that one is what keeps a copy out of positions that return
+			 * their input; this one only decides where a copy is worth
+			 * making, so the two drifting apart costs a detoast rather than
+			 * correctness.
+			 */
+			return expression_tree_walker(node, pull_multi_detoast_walker,
+										  context);
+	}
+}
+
+/*
+ * pull_detoast_vars
+ *		Find the scan-slot Vars that a plan node's targetlist and qual would
+ *		detoast: one Var per attribute read in an argument position, with
+ *		*multi holding the attributes read in two or more.
+ *
+ * A reference counts when the Var is a direct argument of a function-like
+ * node that reads the whole value and does not return it: function and
+ * operator calls, casts through I/O functions, field and subscript access,
+ * array construction and row comparison.  Bare Vars, Vars under constructs
+ * that may return them unchanged (CASE, COALESCE, GREATEST/LEAST, NULLIF),
+ * and Vars passed to a function that, by ExecFuncArgRead(), may read only
+ * part of its argument or is handed the stored datum, do not count.  Only Vars with the given varno count (0 means any, for scan nodes;
+ * OUTER_VAR or INNER_VAR for joins and aggregates).  The caller checks
+ * toastability.
+ */
+List *
+pull_detoast_vars(List *targetlist, List *qual, Index varno, Bitmapset **multi)
+{
+	pull_multi_detoast_context context;
+
+	context.varno = varno;
+	context.seen = NULL;
+	context.multi = NULL;
+	context.vars = NIL;
+
+	pull_multi_detoast_walker((Node *) targetlist, &context);
+	pull_multi_detoast_walker((Node *) qual, &context);
+
+	bms_free(context.seen);
+	*multi = context.multi;
+	return context.vars;
+}

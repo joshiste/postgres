@@ -100,6 +100,7 @@ typedef enum
 
 /* GUC parameters */
 extern PGDLLIMPORT int debug_parallel_query;
+extern PGDLLIMPORT bool detoast_reuse;
 extern PGDLLIMPORT bool parallel_leader_participation;
 extern PGDLLIMPORT bool enable_distinct_reordering;
 
@@ -167,6 +168,9 @@ extern ScalarArrayOpExpr *make_SAOP_expr(Oid oper, Node *leftexpr,
 										 Oid coltype, Oid arraycollid,
 										 Oid inputcollid, List *exprs,
 										 bool haveNonConst);
+
+extern List *pull_detoast_vars(List *targetlist, List *qual, Index varno,
+							   Bitmapset **multi);
 
 /* in util/predtest.c: */
 
